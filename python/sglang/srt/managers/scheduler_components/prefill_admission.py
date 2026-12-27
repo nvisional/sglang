@@ -158,6 +158,16 @@ class _ChunkedHold(msgspec.Struct, frozen=True, kw_only=True):
     mm_patches: int = 0
 
 
+class _CountedTotals(msgspec.Struct, kw_only=True):
+    """`counted_reqs`' sums for `_decode_bound` and `_paged_input`; a request
+    joins them at the first read after it is counted, and leaves on uncount."""
+
+    decode_tokens: float = 0.0
+    rest_tokens: int = 0
+    shares: Dict[int, Tuple[float, int]] = {}
+    unread: List[Req] = []
+
+
 class PrefillOutcome(msgspec.Struct, frozen=True, kw_only=True):
     """A request can be admitted even when its verdict stops the scan."""
 
@@ -265,6 +275,7 @@ class PrefillAdder:
         # The requests holding this pass's budget: those it runs and a skipped
         # chunked request.
         self.counted_reqs: List[Req] = []
+        self._counted_totals = _CountedTotals()
         self.preempt_list = []
         # `_decode_bound`'s share of the running batch, read once a pass.
         self._running_decode_tokens: Optional[float] = None
@@ -391,7 +402,40 @@ class PrefillAdder:
                 req.prefix_len, req.extend_end
             )
         self.can_run_list.append(req)
-        self.counted_reqs.append(req)
+        self._count(req)
+
+    def _count(self, req: Req, *, at_front: bool = False) -> None:
+        if at_front:
+            self.counted_reqs.insert(0, req)
+        else:
+            self.counted_reqs.append(req)
+        self._counted_totals.unread.append(req)
+
+    def _uncount(self, req: Req) -> None:
+        self.counted_reqs.remove(req)
+        totals = self._counted_totals
+        share = totals.shares.pop(id(req), None)
+        if share is None:
+            totals.unread.remove(req)
+        else:
+            totals.decode_tokens -= share[0]
+            totals.rest_tokens -= share[1]
+
+    def _read_counted_totals(self) -> _CountedTotals:
+        totals = self._counted_totals
+        for r in totals.unread:
+            rest = len(r.full_untruncated_fill_ids) - r.extend_end
+            share = (
+                self._admitted_decode_bound(r),
+                self._storage_tokens(rest, prefix_tokens=r.extend_end)
+                if rest > 0
+                else 0,
+            )
+            totals.shares[id(r)] = share
+            totals.decode_tokens += share[0]
+            totals.rest_tokens += share[1]
+        totals.unread.clear()
+        return totals
 
     @property
     def rem_total_tokens(self):
@@ -777,16 +821,15 @@ class PrefillAdder:
             if hold.new_len:
                 if at_front:
                     self.can_run_list.insert(0, req)
-                    self.counted_reqs.insert(0, req)
                 else:
                     self.can_run_list.append(req)
-                    self.counted_reqs.append(req)
+                self._count(req, at_front=at_front)
             else:
-                self.counted_reqs.append(req)
+                self._count(req)
         else:
             if hold.new_len:
                 self.can_run_list.remove(req)
-            self.counted_reqs.remove(req)
+            self._uncount(req)
 
     @capacity_decision
     def expand_chunked_req(
@@ -1012,25 +1055,23 @@ class PrefillAdder:
             self._running_decode_tokens = self._exact_tokens(
                 running
             ) + self._estimated_tokens(running, running=True)
-        admitted = [*self.counted_reqs, req]
         return DecodeProjection.at_once(
             self._running_decode_tokens
-            + self._exact_tokens(admitted)
-            + self._estimated_tokens(admitted, running=False),
+            + self._read_counted_totals().decode_tokens
+            + self._admitted_decode_bound(req),
             paged_input=self._paged_input(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             headroom=self._decode_headroom,
         )
 
+    def _admitted_decode_bound(self, req: Req) -> float:
+        return self._exact_tokens([req]) + self._estimated_tokens([req], running=False)
+
     def _paged_input(self, req: Req) -> int:
         """Rows the admitted prompts still allocate: ``req``'s whole prompt,
         its overhead and slot reserve, and each admitted or skipped chunk's
         rest."""
-        rests = sum(
-            self._storage_tokens(rest, prefix_tokens=r.extend_end)
-            for r in self.counted_reqs
-            if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
-        )
+        rests = self._read_counted_totals().rest_tokens
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
         return (
             self._storage_tokens(prompt_tokens, prefix_tokens=0)

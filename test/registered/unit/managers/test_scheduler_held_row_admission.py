@@ -15,6 +15,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
     PrefillOutcome,
+    _CountedTotals,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -74,6 +75,7 @@ class _Adder(PrefillAdder):
         self.memory_budget = SimpleNamespace(has_state_slots=False)
         self.can_run_list = []
         self.counted_reqs = []
+        self._counted_totals = _CountedTotals()
         self.preempt_list = []
         self.new_chunked_req = None
         self.remaining_mm_patches = None
