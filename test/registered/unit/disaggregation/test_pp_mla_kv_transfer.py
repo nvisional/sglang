@@ -8,7 +8,7 @@ from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.nixl_utils import nixl_peer_layout
+from sglang.test.nixl_utils import nixl_peer, nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -211,6 +211,59 @@ class TestPointerAndIndexViewsAgree(CustomTestCase):
                         self.assertEqual(indices, expected)
                         covered += indices
                 self.assertEqual(sorted(covered), list(range(n_dst)))
+
+
+class _DcpStubKVManager(_StubKVManager):
+    """A prefill at dcp_size=1 facing a decode with dcp_size > 1."""
+
+    requires_dcp_relayout = CommonKVManager.requires_dcp_relayout
+    prepare_dcp_token_item_lens = CommonKVManager.prepare_dcp_token_item_lens
+
+    def __init__(self, *, num_draft_entries: int = 0, **kwargs):
+        super().__init__(**kwargs)
+        self.dcp_size = 1
+        self.dcp_rank = 0
+        self.kv_args.page_size = 1
+        self.kv_args.num_draft_entries = num_draft_entries
+
+
+def _dcp_dst_indices(manager, num_draft):
+    # Decode pages hold dcp_size times as many draft rows as target rows.
+    n_dst = NUM_LAYERS + num_draft
+    layout = nixl_peer_layout(
+        dcp_size=2,
+        dcp_rank=0,
+        kv_item_lens=[ITEM_LEN] * NUM_LAYERS + [2 * ITEM_LEN] * num_draft,
+        kv_mem_kinds=["VRAM"] * n_dst,
+    )
+    peer = nixl_peer(None, "decode", kv=list(range(n_dst)), layout=layout)
+    return NixlKVManager._prepare_payload_xfer(manager, peer).dcp_dst_region_indices
+
+
+class TestDcpRelayoutKeepsPpLayerSpan(CustomTestCase):
+    """A pp>1 prefill relaying plain-MLA KV to a pp=1 DCP decode must write
+    each stage into its own layer range, with draft entries at the pool's tail,
+    instead of every stage landing on the decode's first layers."""
+
+    def test_stages_tile_the_decode_pool_exactly_once(self):
+        for num_draft in (0, 1):
+            covered = []
+            n_dst = NUM_LAYERS + num_draft
+            for rank, (start, num) in enumerate(_pp_layer_split(NUM_LAYERS, 4)):
+                local_draft = num_draft if rank == 3 else 0
+                manager = _DcpStubKVManager(
+                    pp_size=4,
+                    prefill_start_layer=start,
+                    n_src=num + local_draft,
+                    num_draft_entries=local_draft,
+                )
+                with self.subTest(rank=rank, num_draft=num_draft):
+                    indices = _dcp_dst_indices(manager, num_draft)
+                    expected = list(range(start, start + num))
+                    expected += list(range(NUM_LAYERS, NUM_LAYERS + local_draft))
+                    self.assertEqual(indices, expected)
+                    covered += indices
+            self.assertEqual(sorted(covered), list(range(n_dst)))
 
 
 if __name__ == "__main__":

@@ -1390,12 +1390,20 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         decode_only_spec_dec = n_dst > n_src
 
         if self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank):
-            dst_indices = resolve_dcp_dst_entry_indices(
-                self.kv_args.kv_layer_ids,
-                layout.kv_layer_ids,
-                n_src,
-                n_dst,
-            )
+            if self.kv_args.kv_layer_ids or layout.kv_layer_ids:
+                dst_indices = resolve_dcp_dst_entry_indices(
+                    self.kv_args.kv_layer_ids,
+                    layout.kv_layer_ids,
+                    n_src,
+                    n_dst,
+                )
+            else:
+                # Plain MLA and DSA pools export no layer ids, so a PP stage
+                # keeps its own layer span (draft entries at the tail), as in
+                # the non-DCP path and Mooncake's DCP path.
+                _, dst_indices, _ = self.get_mla_kv_ptrs_with_pp(
+                    list(range(n_src)), list(range(n_dst))
+                )
             dst_kv_mem_kinds = [layout.kv_mem_kinds[j] for j in dst_indices]
             dst_kv_item_lens = [layout.kv_item_lens[j] for j in dst_indices]
             dst_mem_kind = _homogeneous_kv_mem_kind(
